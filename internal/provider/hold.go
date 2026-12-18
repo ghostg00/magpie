@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/plugin"
@@ -30,12 +31,20 @@ var held struct {
 	// fgen is filememo's generation it was built in: a write that only
 	// tells filememo (settings.Save, an account's file) has it built again
 	fgen uint64
-	// roots is the providers' and the settings' files as last looked at
-	roots [2]rootStamp
+	// roots is the providers', settings' and plugin-providers' files as last looked at
+	roots [3]rootStamp
 	// stamp is StampNow's files as a request holding the catalog last
 	// looked at them, at stampAt (stampNowFiles)
-	stamp   [3]rootStamp
+	stamp   [4]rootStamp
 	stampAt time.Time
+	// paths caches [providers.json, settings.json, catalog cache, plugin-providers.json]
+	// for the current environment and portable root so Hold and StampNow avoid
+	// rebuilding file paths on every request.
+	paths         [4]string
+	pathsEnv      uint64
+	pathsGen      uint64
+	pathsPortable string
+	pathsSet      bool
 }
 
 // rootStamp is a file's time and size, or that it wasn't there.
@@ -53,10 +62,23 @@ func stampOf(path string) rootStamp {
 	return rootStamp{fi.ModTime(), fi.Size(), true}
 }
 
+// stampPathsLocked returns the cached stamp file paths for env, recomputing
+// them only when the environment, generation or portable root changed.
+// Called with held held.
+func stampPathsLocked(env uint64) [4]string {
+	p := appdir.Portable()
+	if !held.pathsSet || held.pathsEnv != env || held.pathsGen != held.gen || held.pathsPortable != p {
+		held.paths = [4]string{Path(), settings.Path(), catalog.CachePath(), plugin.ProvidersPath()}
+		held.pathsEnv, held.pathsGen, held.pathsPortable, held.pathsSet = env, held.gen, p, true
+	}
+	return held.paths
+}
+
 // heldFreshLocked drops what is built when a file was written since, by
-// this process (filememo.Gen) or, for the providers' and the settings'
-// files, by another (the CLI's "magpie group add", seen by the next
-// request, not a second later). Called with held held.
+// this process (filememo.Gen) or, for the providers', settings' and
+// plugin-providers' files, by another (the CLI's "magpie group add" or
+// "magpie provider refresh", seen by the next request, not a second later).
+// Called with held held.
 func heldFreshLocked(look bool) {
 	if g := filememo.Gen(); g != held.fgen {
 		held.built, held.fgen = nil, g
@@ -64,7 +86,8 @@ func heldFreshLocked(look bool) {
 	if !look {
 		return
 	}
-	for i, path := range [2]string{Path(), settings.Path()} {
+	paths := stampPathsLocked(held.env)
+	for i, path := range [3]string{paths[0], paths[1], paths[3]} {
 		if st := stampOf(path); st != held.roots[i] {
 			held.roots[i] = st
 			held.built = nil
@@ -164,15 +187,16 @@ func dropHeld() {
 // builds again now and then all the same.
 type Stamp struct {
 	gen, fgen, env uint64
-	roots          [3]rootStamp
+	roots          [4]rootStamp
 }
 
 // StampNow is the Stamp as things are now.
 func StampNow() Stamp {
+	env := environSum()
 	held.Lock()
 	gen := held.gen
 	held.Unlock()
-	return Stamp{gen: gen, fgen: filememo.Gen(), env: environSum(), roots: stampNowFiles()}
+	return Stamp{gen: gen, fgen: filememo.Gen(), env: env, roots: stampNowFiles(env)}
 }
 
 // stampLooks counts StampNow's looks at its files, for a test.
@@ -185,15 +209,19 @@ var stampLooks atomic.Int64
 // Providers page poll spent (~600 of them a poll with 200 providers).
 // Another process's write is seen by the next request, as Hold's look
 // sees it.
-func stampNowFiles() [3]rootStamp {
+func stampNowFiles(env uint64) [4]rootStamp {
 	held.Lock()
 	roots, fresh := held.stamp, held.holds > 0 && !held.stampAt.IsZero() && time.Since(held.stampAt) < heldFor
+	var paths [4]string
+	if !fresh {
+		paths = stampPathsLocked(env)
+	}
 	held.Unlock()
 	if fresh {
 		return roots
 	}
 	stampLooks.Add(1)
-	roots = [3]rootStamp{stampOf(Path()), stampOf(settings.Path()), stampOf(catalog.CachePath())}
+	roots = [4]rootStamp{stampOf(paths[0]), stampOf(paths[1]), stampOf(paths[2]), stampOf(paths[3])}
 	held.Lock()
 	if held.holds > 0 {
 		held.stamp, held.stampAt = roots, time.Now()

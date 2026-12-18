@@ -834,9 +834,24 @@ function proxyRefuses(p, input) {
 // and whether the last it asked answered
 const listing = new AsyncLocalStorage()
 
+// OfflineListingError is thrown by asked() when a local-only metadata relist
+// (for a ListingAskedOnly plugin after an update) tries to hit the network.
+class OfflineListingError extends Error {
+  constructor() {
+    super("offline listing")
+    this.name = "OfflineListingError"
+  }
+}
+
 function asked(input, init) {
   const l = listing.getStore()
   if (!l) return sent(input, init)
+  if (l.offline) {
+    l.tried = true
+    l.lastOk = false
+    l.said = "offline listing"
+    return Promise.reject(new OfflineListingError())
+  }
   l.tried = true
   return sent(input, init).then(
     (res) => ((l.lastOk = res.ok), (l.said = res.ok ? "" : `HTTP ${res.status}`), res),
@@ -2706,7 +2721,7 @@ const listErrorEvery = 6 * 60 * 60 * 1000
 // signInOf is what tells one sign-in of an account from the next.
 const signInOf = (a) => JSON.stringify([a?.access ?? "", a?.refresh ?? "", a?.key ?? ""])
 
-async function info(id, key, strict, limit, quiet, signal, refresh) {
+async function info(id, key, strict, limit, quiet, signal, refresh, local = false) {
   const md = mdev()[id]
   const cfg = providerConfig(id)
   const out = {
@@ -2793,10 +2808,10 @@ async function info(id, key, strict, limit, quiet, signal, refresh) {
     // the renewal wait — the sum (15s + 20s) took a single provider past
     // refreshDeadline, and the whole listing with it (#4065)
     const began = Date.now()
-    await fresh(id, k)
+    if (!local) await fresh(id, k)
     const all = readAuth()
     const held = refusedLists.get(k)
-    if (held && all[k] && held.sign === signInOf(all[k]) && Date.now() - held.at < retryAfter(held.n)) {
+    if (!local && held && all[k] && held.sign === signInOf(all[k]) && Date.now() - held.at < retryAfter(held.n)) {
       // refused before, and nothing changed since: the vendor isn't asked
       // again, and the account stays marked as it was
       const r = reach.getStore()
@@ -2810,11 +2825,17 @@ async function info(id, key, strict, limit, quiet, signal, refresh) {
     const ctl = new AbortController()
     if (signal?.aborted) ctl.abort()
     else signal?.addEventListener("abort", () => ctl.abort(), { once: true })
+    const l = { tried: false, lastOk: false, offline: local }
     try {
       const given = JSON.parse(JSON.stringify(out))
-      const l = { tried: false, lastOk: false }
-      const ask = () => listing.run(l, () => inScope(id, k, () => ph.models(given, { auth: authCopy(k), signal: ctl.signal, ...(refresh ? { refresh: true } : {}) })))
+      const ask = () => listing.run(l, () => inScope(id, k, () => ph.models(given, { auth: authCopy(k), signal: ctl.signal, ...(refresh ? { refresh: true } : {}), ...(local ? { local: true } : {}) })))
       const next = limit > 0 ? await inTime(ask, Math.max(limit - (Date.now() - began), 0), "the plugin's model list", ctl) : await ask()
+      if (local && l.tried) {
+        out.fellBack = true
+        out.offlineFellBack = true
+        out.listError = ""
+        continue
+      }
       // a hook that asked its vendor, got no list and gave back the one it
       // was given fell back: magpie keeps the list it had, as a built-in
       // whose fetch failed keeps the one it fetched last; so does one that
@@ -2830,9 +2851,17 @@ async function info(id, key, strict, limit, quiet, signal, refresh) {
       const why = next?.[Symbol.for("magpie.fellBackWhy")]
       if (out.fellBack) out.listError = (typeof why === "string" && why.trim()) || l.said || "the plugin couldn't get its vendor's list"
       out.models = Object.fromEntries(Object.entries(next ?? {}).map(([k, m]) => [k, hooked({ ...m, id: k, providerID: id })]))
-      refusedLists.delete(k)
-      listErrorsSaid.delete(`${h.spec}\n${id}\n${k}`)
+      if (!local) {
+        refusedLists.delete(k)
+        listErrorsSaid.delete(`${h.spec}\n${id}\n${k}`)
+      }
     } catch (e) {
+      if (local) {
+        out.fellBack = true
+        out.offlineFellBack = true
+        out.listError = ""
+        continue
+      }
       // a listing that gave up waiting: what the hook gives later is no
       // list a request should be built from
       if (e instanceof Late) out.late = true
@@ -3248,7 +3277,7 @@ function tiersOf(v) {
 // typed are the option values the editor's form holds for a provider whose
 // list the user fetches (Fetch models), before a Save, by provider id:
 // its models hooks read them in place of the saved ones (withTyped).
-async function providers({ proxies, off, only, with: also, ask, refresh, typed } = {}, signal) {
+async function providers({ proxies, off, only, with: also, ask, local, refresh, typed } = {}, signal) {
   const stored = readAuth()
   // a provider switched off in magpie is asked nothing: its models hook
   // (and the sign-in renewal before it) would reach its vendor. It is
@@ -3256,10 +3285,24 @@ async function providers({ proxies, off, only, with: also, ask, refresh, typed }
   // one that acts only when asked (magpie puts it in off), and, when only
   // names the plugins to ask (one just installed or updated), one of
   // another plugin, unless with names it (the changed plugin served it
-  // last) or ask does (signed in just now).
-  const asked = new Set([...(Array.isArray(ask) ? ask : []), ...(Array.isArray(also) ? also : [])])
+  // last) or ask does (signed in just now). local names ListingAskedOnly
+  // providers whose installed plugin version changed: only plugins that
+  // explicitly opt in with provider.localModels === true run their models
+  // hook offline (no sign-in renewal, outbound fetch blocked) to pick up
+  // updated model capabilities without contacting the vendor.
+  const localOnly = new Set(Array.isArray(local) ? local : [])
+  const asked = new Set([...(Array.isArray(ask) ? ask : []), ...(Array.isArray(also) ? also : []), ...localOnly])
   const quietOf = (id, spec) =>
     off?.includes?.(id) || (Array.isArray(only) && !only.includes(spec) && !asked.has(id))
+  const supportsLocalModels = (id) => {
+    const server = auths().get(id)?.spec
+    return hooks.some((h) => {
+      const ph = h.hooks.provider
+      if (ph?.id !== id || typeof ph.models !== "function" || ph.localModels !== true) return false
+      if (server && h.spec !== server && signsIn(h.spec).includes(id)) return false
+      return true
+    })
+  }
   // the providers the user refreshes the list of (Fetch models, Refresh,
   // magpie sync): their models hooks are told refresh, so one that keeps
   // its list and asks its vendor again only when told (Antigravity's)
@@ -3276,6 +3319,32 @@ async function providers({ proxies, off, only, with: also, ask, refresh, typed }
     if (quietOf(id, a.spec)) {
       const p = await info(id, undefined, false, listWait, true)
       return { ...rowOf(id, a, keys, stored, p, []), quiet: true }
+    }
+    if (localOnly.has(id) && !refreshing.has(id)) {
+      if (!supportsLocalModels(id)) {
+        const q = await info(id, undefined, false, listWait, true)
+        return { ...rowOf(id, a, keys, stored, q, []), quiet: true, localTried: true }
+      }
+      const p = await info(id, undefined, false, listWait, false, signal, false, true)
+      if (p.offlineFellBack || p.fellBack) {
+        const q = await info(id, undefined, false, listWait, true)
+        return { ...rowOf(id, a, keys, stored, q, []), quiet: true, localTried: true }
+      }
+      const own = await Promise.all(
+        keys.slice(1).map((k) =>
+          info(id, k, false, listWait, false, signal, false, true)
+            .then((q) => {
+              if (!q.offlineFellBack && !q.fellBack) keepInfo(k, q, gens.get(k))
+              return q
+            })
+            .catch((e) => ({ failed: true, listError: e?.message ?? String(e) })),
+        ),
+      )
+      keepInfo(keys[0] ?? id, p, gens.get(keys[0] ?? id))
+      const fresh = readAuth()
+      const current = { ...stored }
+      for (const k of keys) if (fresh[k]) current[k] = fresh[k]
+      return rowOf(id, a, keys, current, p, own)
     }
     // every account is listed side by side, each hook given listWait: a
     // second account no longer waits behind the first, where two

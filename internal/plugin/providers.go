@@ -262,6 +262,15 @@ type Provider struct {
 	// Quiet says the listing asked it nothing (listingArgs): its lists
 	// are the ones told before (keepListed), and it is never kept.
 	Quiet bool `json:"quiet,omitempty"`
+	// LocalTried says a post-update local relist either was not opted into
+	// (provider.localModels !== true) or fell back offline: keepListed keeps
+	// the previous lists and records the new PluginVersion so it is not
+	// retried until the plugin updates again. Never kept on disk.
+	LocalTried bool `json:"localTried,omitempty"`
+	// PluginVersion is Installed(Spec) when Models was last listed (or
+	// baselined for a ListingAskedOnly provider), so an opt-in plugin update
+	// can trigger one offline metadata relist without contacting the vendor.
+	PluginVersion string `json:"pluginVersion,omitempty"`
 	// Accounts are the accounts signed in to it, the one kept under its
 	// own id first; SignedIn, AuthType and AccountID are that one's.
 	Accounts []Account `json:"accounts"`
@@ -559,6 +568,10 @@ func relistWait() time.Duration {
 
 func providersPath() string { return filepath.Join(settings.Dir(), "plugin-providers.json") }
 
+// ProvidersPath is the path to plugin-providers.json so internal/provider can
+// detect refreshes written by another magpie process.
+func ProvidersPath() string { return providersPath() }
+
 // ListedAt is when the plugins last listed their providers and models, as
 // a built-in's list is dated by when it was fetched.
 func ListedAt() (time.Time, bool) {
@@ -649,7 +662,8 @@ func ProvidersAsking(ctx context.Context, ids ...string) ([]Provider, error) {
 	epoch, scope := provEpoch, listScope{}
 	scope.widen(nil, nil, append(slices.Collect(maps.Keys(provScope.ask)), ids...))
 	provMu.Unlock()
-	args := listingArgs(scope)
+	versions := installedVersionsOfList()
+	args := listingArgs(scope, versions)
 	if userRefresh(ctx) && len(ids) > 0 {
 		args["refresh"] = slices.Compact(slices.Sorted(slices.Values(ids)))
 		if typed := typedOptionsOf(ctx, ids); len(typed) > 0 {
@@ -668,7 +682,7 @@ func ProvidersAsking(ctx context.Context, ids ...string) ([]Provider, error) {
 	if err := Call(ctx, "providers", args, &ps); err != nil {
 		return nil, err
 	}
-	ps = commitProviders(ps, nil)
+	ps = commitProvidersWithVersions(ps, nil, versions)
 	provMu.Lock()
 	if provEpoch == epoch {
 		provScope.listed()
@@ -741,7 +755,14 @@ func userRefresh(ctx context.Context) bool {
 // epoch, when given, is the invalidation the read began under: a newer
 // one that went by meanwhile stands, and ps is then only given back.
 func commitProviders(ps []Provider, epoch *uint64) []Provider {
-	ps, _ = keepProviders(ps, epoch)
+	return commitProvidersWithVersions(ps, epoch, nil)
+}
+
+// commitProvidersWithVersions is commitProviders with the plugin versions
+// sampled before the listing started (installedVersionsOfList), passed to
+// keepProvidersWithVersions so PluginVersion is stamped without I/O under lock.
+func commitProvidersWithVersions(ps []Provider, epoch *uint64, versions map[string]string) []Provider {
+	ps, _ = keepProvidersWithVersions(ps, epoch, versions)
 	return ps
 }
 
@@ -749,15 +770,23 @@ func commitProviders(ps []Provider, epoch *uint64) []Provider {
 // when the one kept now is another: nil when it is the same, nothing was
 // kept before, or a newer invalidation stood.
 func keepProviders(ps []Provider, epoch *uint64) (kept, before []Provider) {
+	return keepProvidersWithVersions(ps, epoch, nil)
+}
+
+// keepProvidersWithVersions is keepProviders using versions sampled before
+// the listing started; a nil versions preserves existing PluginVersion values.
+func keepProvidersWithVersions(ps []Provider, epoch *uint64, versions map[string]string) (kept, before []Provider) {
 	// Serialize publishers without blocking Cached on Windows rename retries.
+	// Release provWriteMu before calling listed() so synchronous OnChangeNow
+	// hooks cannot deadlock if they call Cached().
 	provWriteMu.Lock()
-	defer provWriteMu.Unlock()
 	provMu.Lock()
 	if epoch != nil && provEpoch != *epoch {
 		provMu.Unlock()
+		provWriteMu.Unlock()
 		return ps, nil
 	}
-	ps = keepListed(ps, provCache)
+	ps = keepListedVersions(ps, provCache, versions)
 	ps = keepUnloaded(ps, provCache)
 	was := provCache
 	provCache, provGood, provTried = ps, true, true
@@ -771,8 +800,8 @@ func keepProviders(ps []Provider, epoch *uint64) (kept, before []Provider) {
 		if was == nil {
 			// what an earlier run kept: a start that lists the same is no
 			// change
-			if kept, err := steady.ReadFile(providersPath()); err == nil {
-				_ = json.Unmarshal(kept, &was)
+			if keptDisk, err := steady.ReadFile(providersPath()); err == nil {
+				_ = json.Unmarshal(keptDisk, &was)
 			}
 		}
 		if writeWhole(providersPath(), b) == nil {
@@ -783,6 +812,7 @@ func keepProviders(ps []Provider, epoch *uint64) (kept, before []Provider) {
 			}
 		}
 	}
+	provWriteMu.Unlock()
 	if err != nil || !sameList(was, b) {
 		listed()
 		return ps, was
@@ -825,11 +855,12 @@ var refreshProviders = func(ctx context.Context, epoch uint64) error {
 		scope.widen(nil, nil, nil)
 	}
 	provMu.Unlock()
+	versions := installedVersionsOfList()
 	var ps []Provider
-	if err := callWithTimeout(ctx, "providers", listingArgs(scope), &ps, refreshDeadline); err != nil {
+	if err := callWithTimeout(ctx, "providers", listingArgs(scope, versions), &ps, refreshDeadline); err != nil {
 		return err
 	}
-	if kept, before := keepProviders(ps, &epoch); before != nil {
+	if kept, before := keepProvidersWithVersions(ps, &epoch, versions); before != nil {
 		relisted(before, kept)
 	}
 	return nil
@@ -958,30 +989,52 @@ var ListingOff func() []string
 // each account's models of the vendor, renewing its sign-in first. They
 // are listed on a sign-in to them (the host's auth event) and when the
 // user fetches their models (ProvidersAsking), never in a listing magpie
-// begins itself: at start, every hour, after a plugin's update.
+// begins itself: at start, every hour, or after another plugin's update.
+// When an opted-in plugin (provider.localModels === true) updates to a new
+// installed version, its models hook may run once offline (no renewal, no
+// fetch) to recompute local model capabilities.
 var ListingAskedOnly func() []string
 
 // listingArgs is what a providers call is given: the proxies each list is
 // asked through, and the providers not to ask, which keep the list they
 // told last (keepListed): those switched off (ListingOff), those that act
-// only when asked unless scope asks them, and with scope.some those of
-// the plugins it doesn't name (only) but for the providers it does
-// (with, ask).
-func listingArgs(scope listScope) map[string]any {
+// only when asked unless scope asks them (or their recorded PluginVersion
+// differs from the installed version in versions, in which case they go in
+// local for an opt-in offline metadata relist), and with scope.some those
+// of the plugins it doesn't name (only) but for the providers it does
+// (with, ask, local).
+func listingArgs(scope listScope, versions map[string]string) map[string]any {
 	args := map[string]any{"proxies": listingProxies()}
 	var off []string
 	if ListingOff != nil {
 		off = ListingOff()
 	}
+	var local []string
 	if ListingAskedOnly != nil {
+		last := lastListedByID()
 		for _, id := range ListingAskedOnly() {
-			if !scope.ask[id] && !slices.Contains(off, id) {
-				off = append(off, id)
+			if scope.ask[id] || slices.Contains(off, id) {
+				continue
 			}
+			// When the installed plugin version differs from what was last
+			// recorded (including an empty PluginVersion from an older
+			// plugin-providers.json), send id in local: host.js only invokes
+			// the models hook if the plugin opted in with localModels === true,
+			// and non-opt-in plugins stay quiet and record the baseline version.
+			if had, ok := last[id]; ok && len(had.Models) > 0 {
+				if v := versions[had.Spec]; v != "" && had.PluginVersion != v {
+					local = append(local, id)
+					continue
+				}
+			}
+			off = append(off, id)
 		}
 	}
 	if len(off) > 0 {
 		args["off"] = off
+	}
+	if len(local) > 0 {
+		args["local"] = local
 	}
 	if scope.some {
 		only := slices.Sorted(maps.Keys(scope.specs))
@@ -997,6 +1050,36 @@ func listingArgs(scope listScope) map[string]any {
 		args["ask"] = slices.Sorted(maps.Keys(scope.ask))
 	}
 	return args
+}
+
+// installedVersionsOfList reads Installed(spec) for every plugin in
+// plugins.json outside provMu, so listingArgs and keepListed share one
+// consistent snapshot without filesystem I/O under lock.
+func installedVersionsOfList() map[string]string {
+	es := list().Plugins
+	out := make(map[string]string, len(es))
+	for _, e := range es {
+		if v := Installed(e.Spec); v != "" {
+			out[e.Spec] = v
+		}
+	}
+	return out
+}
+
+// lastListedByID returns the last known Provider per provider ID from memory
+// or disk, used to detect plugin version changes on ListingAskedOnly providers.
+func lastListedByID() map[string]Provider {
+	provMu.Lock()
+	last := provCache
+	provMu.Unlock()
+	if last == nil {
+		last = savedProviders()
+	}
+	byID := make(map[string]Provider, len(last))
+	for _, p := range last {
+		byID[p.ID] = p
+	}
+	return byID
 }
 
 // listingProxies are the proxies each provider's model list is asked
@@ -1022,7 +1105,11 @@ func listingProxies() map[string]map[string]string {
 // it told last: a built-in whose fetch fails keeps the list it fetched
 // last too, so a vendor's hiccup never shrinks the models to the plugin's
 // short defaults.
-func keepListed(ps, last []Provider) []Provider {
+func keepListed(ps, last []Provider) []Provider { return keepListedVersions(ps, last, nil) }
+
+// keepListedVersions is keepListed with the plugin versions sampled before
+// a host listing started; nil preserves PluginVersion verbatim for disk reloads.
+func keepListedVersions(ps, last []Provider, versions map[string]string) []Provider {
 	if last == nil {
 		if b, err := steady.ReadFile(providersPath()); err == nil {
 			_ = json.Unmarshal(b, &last)
@@ -1034,23 +1121,35 @@ func keepListed(ps, last []Provider) []Provider {
 	}
 	for i, p := range ps {
 		l, ok := was[p.Spec+"\x00"+p.ID]
+		wasLocalTried := p.LocalTried
+		ps[i].LocalTried = false
 		if p.Quiet {
 			ps[i].Quiet = false
 			if ok {
 				ps[i] = keepQuiet(ps[i], l)
-				continue
+				if versions != nil && (wasLocalTried || ps[i].PluginVersion == "") {
+					ps[i].PluginVersion = versions[ps[i].Spec]
+				}
 			}
+			continue
 		}
 		if !ok {
+			if versions != nil && !p.FellBack {
+				ps[i].PluginVersion = versions[ps[i].Spec]
+			}
 			continue
 		}
 		if p.FellBack && !l.FellBack && len(l.Models) > 0 {
-			ps[i].Models, ps[i].FellBack, ps[i].ListError = l.Models, false, ""
+			ps[i].Models, ps[i].FellBack, ps[i].ListError, ps[i].PluginVersion = l.Models, false, "", l.PluginVersion
 			ps[i].ListKept = true
 			// the first account's list is the provider's: it is kept with it
 			if len(ps[i].Accounts) > 0 && ps[i].Accounts[0].Models == nil {
 				ps[i].Accounts[0].FellBack, ps[i].Accounts[0].ListError = false, ""
 			}
+		} else if versions != nil && !p.FellBack {
+			ps[i].PluginVersion = versions[ps[i].Spec]
+		} else if p.FellBack {
+			ps[i].PluginVersion = l.PluginVersion
 		}
 		for j, a := range p.Accounts {
 			if !a.FellBack {
@@ -1074,7 +1173,7 @@ func keepListed(ps, last []Provider) []Provider {
 // list of its own, offered every model of the provider until it was asked
 // again.
 func keepQuiet(p, l Provider) Provider {
-	p.Models, p.FellBack, p.ListError = l.Models, l.FellBack, l.ListError
+	p.Models, p.FellBack, p.ListError, p.PluginVersion = l.Models, l.FellBack, l.ListError, l.PluginVersion
 	for j, a := range p.Accounts {
 		for _, b := range l.Accounts {
 			if b.Key == a.Key {
@@ -1142,7 +1241,8 @@ func keepListedMeanwhile() {
 		return
 	}
 	// a list the other magpie's plugin fell back to is the one told
-	// here, and a plugin it had none of keeps what it listed here
+	// here, and a plugin it had none of keeps what it listed here;
+	// versions is nil so disk PluginVersion is preserved verbatim.
 	ps := keepUnloaded(keepListed(saved, last), last)
 	provMu.Lock()
 	provCache, provKeptAt = ps, mod
@@ -1183,18 +1283,58 @@ func UseCached(ps []Provider) {
 	seeList(ps != nil)
 }
 
+// reloadListedElsewhere refreshes provCache from plugin-providers.json when
+// another magpie process wrote a newer file after provKeptAt. Returns the
+// current provCache slice (or nil when provCache has not been populated yet).
+func reloadListedElsewhere() []Provider {
+	provMu.Lock()
+	last, at := provCache, provKeptAt
+	provMu.Unlock()
+	if last == nil {
+		return nil
+	}
+	saved, mod, ok := listedElsewhere(at)
+	if !ok {
+		return last
+	}
+	provWriteMu.Lock()
+	provMu.Lock()
+	last, at = provCache, provKeptAt
+	provMu.Unlock()
+	if last == nil {
+		provWriteMu.Unlock()
+		return nil
+	}
+	if !mod.After(at) {
+		provWriteMu.Unlock()
+		return last
+	}
+	// Preserve disk PluginVersion verbatim (versions == nil) so an external
+	// refresh never stamps a newer installed package version onto an older
+	// listing.
+	ps := keepUnloaded(keepListed(saved, last), last)
+	b, err := json.Marshal(ps)
+	changed := err != nil || !sameList(last, b)
+	provMu.Lock()
+	provCache, provKeptAt = ps, mod
+	provMu.Unlock()
+	provWriteMu.Unlock()
+	if changed {
+		listed()
+	}
+	return ps
+}
+
 // Listed is every provider the plugins last listed, an off plugin's among
 // them, as Cached keeps them, with no sign-in read: false when no listing
 // is known (none kept, plugin-providers.json missing or unreadable), which
 // is never "no providers".
 func Listed() ([]Provider, bool) {
-	provMu.Lock()
-	ps := provCache
-	provMu.Unlock()
-	if ps != nil {
+	if ps := reloadListedElsewhere(); ps != nil {
 		return slices.Clone(ps), true
 	}
 	b, err := steady.ReadFile(providersPath())
+	var ps []Provider
 	if err != nil || json.Unmarshal(b, &ps) != nil {
 		return nil, false
 	}
@@ -1314,9 +1454,7 @@ func CachedBySpec() map[string][]Provider {
 	if len(l.Plugins) == 0 {
 		return nil
 	}
-	provMu.Lock()
-	ps := provCache
-	provMu.Unlock()
+	ps := reloadListedElsewhere()
 	if ps == nil {
 		ps = savedProviders()
 	}
@@ -1348,8 +1486,8 @@ func CachedBySpec() map[string][]Provider {
 func Cached() []Provider {
 	checkList()
 	l := list() // one read of plugins.json for the whole call
+	ps := reloadListedElsewhere()
 	provMu.Lock()
-	ps := provCache
 	good := provGood
 	provMu.Unlock()
 	if ps == nil {

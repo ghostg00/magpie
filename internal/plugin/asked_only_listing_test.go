@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -282,4 +283,363 @@ func TestUserRefreshTellsTheModelsHook(t *testing.T) {
 	step("a listing with the user's mark asking no provider", listing(UserRefresh(ctx)), false)
 	step("the user's refresh", listing(UserRefresh(ctx), "fakeco"), true)
 	step("magpie's own listing after it", listing(ctx), false)
+}
+
+// Updating a ListingAskedOnly plugin that opts in via provider.localModels === true
+// triggers one offline/local metadata relist so new capabilities (such as pdf)
+// take effect immediately without passing refresh: true or contacting the
+// vendor, across all signed-in accounts, and subsequent listings stay quiet
+// until the plugin updates again.
+func TestAskedOnlyLocalRelistOnPluginUpdate(t *testing.T) {
+	sandbox(t)
+	logf := filepath.Join(t.TempDir(), "localco.log")
+	t.Setenv("LOCALCO_LOG", logf)
+	wasOff, wasAsked := ListingOff, ListingAskedOnly
+	t.Cleanup(func() { ListingOff, ListingAskedOnly = wasOff, wasAsked })
+	ListingOff = nil
+	ListingAskedOnly = func() []string { return []string{"localco"} }
+
+	dir := t.TempDir()
+	writePlugin := func(ver string, pdf bool) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(fmt.Sprintf(`{"name":"opencode-localco-auth","version":%q,"type":"module","main":"index.js"}`, ver)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		src := fmt.Sprintf(`import { appendFileSync } from "node:fs"
+export const Localco = async () => ({
+  config: async (cfg) => {
+    cfg.provider ??= {}
+    cfg.provider.localco ??= { name: "Localco", npm: "@ai-sdk/openai-compatible", api: "http://127.0.0.1:9/v1" }
+  },
+  provider: {
+    id: "localco",
+    localModels: true,
+    async models(_given, ctx) {
+      appendFileSync(process.env.LOCALCO_LOG, JSON.stringify({ key: ctx?.auth?.key, refresh: !!ctx?.refresh, local: !!ctx?.local }) + "\n")
+      return {
+        "gemini-4-carbon": {
+          id: "gemini-4-carbon",
+          name: "Gemini 4 Carbon",
+          capabilities: {
+            attachment: true,
+            input: { text: true, image: true, video: true, audio: false, pdf: %t },
+            output: { text: true },
+          },
+        },
+      }
+    },
+  },
+  auth: { provider: "localco", methods: [{ type: "api", label: "API key" }] },
+})
+`, pdf)
+		if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readCalls := func() []string {
+		b, _ := os.ReadFile(logf)
+		s := strings.TrimSpace(string(b))
+		if s == "" {
+			return nil
+		}
+		return strings.Split(s, "\n")
+	}
+
+	writePlugin("0.1.83", false)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	entry := filepath.Join(dir, "index.js")
+	if _, err := Add(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"k1", "k2"} {
+		if _, err := APIKey(ctx, "localco", 0, nil, k, NewAccount); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ps, err := Providers(ctx)
+	if err != nil || len(ps) != 1 || len(ps[0].Models) != 1 {
+		t.Fatalf("initial Providers = %+v, %v", ps, err)
+	}
+	if slices.Contains(ps[0].Models[0].Inputs, "pdf") {
+		t.Fatalf("0.1.83 should not advertise pdf: %+v", ps[0].Models[0].Inputs)
+	}
+	if ps[0].PluginVersion != "0.1.83" {
+		t.Fatalf("initial PluginVersion = %q, want 0.1.83", ps[0].PluginVersion)
+	}
+
+	// Regular magpie listing with unchanged version: quiet, hook not called.
+	n0 := len(readCalls())
+	if _, err := Providers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(readCalls()) != n0 {
+		t.Fatalf("unchanged ListingAskedOnly plugin was called again: %v", readCalls())
+	}
+
+	// Update plugin 0.1.83 -> 0.1.86 (adds pdf: true) and restart for this plugin.
+	writePlugin("0.1.86", true)
+	RestartFor(entry)
+	Cached()
+	Refreshed()
+
+	got := Cached()
+	if len(got) != 1 || len(got[0].Models) != 1 || !slices.Contains(got[0].Models[0].Inputs, "pdf") {
+		t.Fatalf("after 0.1.83 -> 0.1.86 update, Cached = %+v, want pdf in inputs", got)
+	}
+	if got[0].PluginVersion != "0.1.86" {
+		t.Fatalf("after update, PluginVersion = %q, want 0.1.86", got[0].PluginVersion)
+	}
+	calls := readCalls()
+	if len(calls) != n0+2 {
+		t.Fatalf("update relist calls = %v, want 2 calls (one per account)", calls)
+	}
+	for _, line := range calls[n0:] {
+		if !strings.Contains(line, `"refresh":false`) || !strings.Contains(line, `"local":true`) {
+			t.Fatalf("update relist call = %s, want refresh=false local=true", line)
+		}
+	}
+
+	// Next listing after version recorded: quiet again.
+	n1 := len(calls)
+	if _, err := Providers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(readCalls()) != n1 {
+		t.Fatalf("subsequent listing after 0.1.86 called hook again: %v", readCalls())
+	}
+
+	// Simulate a cold start from an older plugin-providers.json on disk with
+	// empty PluginVersion and stale capabilities (missing pdf): an opted-in
+	// localModels plugin runs one offline relist, recovers pdf, and stays quiet
+	// on subsequent listings.
+	stale := []Provider{{
+		ID:   "localco",
+		Spec: entry,
+		Name: "Localco",
+		Models: []Model{{
+			ID:         "gemini-4-carbon",
+			Name:       "Gemini 4 Carbon",
+			Inputs:     []string{"text", "image", "video"},
+			InputsSaid: true,
+		}},
+	}}
+	sb, _ := json.Marshal(stale)
+	if err := os.WriteFile(providersPath(), sb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provMu.Lock()
+	provCache, provGood, provTried, provScope = nil, false, false, listScope{}
+	provMu.Unlock()
+	if _, err := Providers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	afterCold := Cached()
+	if len(afterCold) != 1 || !slices.Contains(afterCold[0].Models[0].Inputs, "pdf") || afterCold[0].PluginVersion != "0.1.86" {
+		t.Fatalf("after cold start from empty PluginVersion, Cached = %+v, want pdf and PluginVersion 0.1.86", afterCold)
+	}
+	n2 := len(readCalls())
+	if n2 != n1+2 {
+		t.Fatalf("cold start from empty PluginVersion calls = %d, want %d", n2, n1+2)
+	}
+	if _, err := Providers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(readCalls()) != n2 {
+		t.Fatalf("listing after cold-start baseline called hook again: %v", readCalls())
+	}
+
+	// When the provider is switched off (ListingOff), even a version bump stays quiet.
+	ListingOff = func() []string { return []string{"localco"} }
+	writePlugin("0.1.87", false)
+	RestartFor(entry)
+	Cached()
+	Refreshed()
+	if len(readCalls()) != n2 {
+		t.Fatalf("switched-off ListingAskedOnly plugin was called on update: %v", readCalls())
+	}
+}
+
+// A ListingAskedOnly plugin that does NOT opt in with provider.localModels === true
+// is never invoked during a post-update relist (protecting subprocess-based
+// hooks from running vendor CLIs on update).
+func TestAskedOnlyWithoutLocalModelsStaysQuietOnPluginUpdate(t *testing.T) {
+	sandbox(t)
+	logf := filepath.Join(t.TempDir(), "quietco.log")
+	t.Setenv("QUIETCO_LOG", logf)
+	wasOff, wasAsked := ListingOff, ListingAskedOnly
+	t.Cleanup(func() { ListingOff, ListingAskedOnly = wasOff, wasAsked })
+	ListingOff = nil
+	ListingAskedOnly = func() []string { return []string{"quietco"} }
+
+	dir := t.TempDir()
+	writePkg := func(ver string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(fmt.Sprintf(`{"name":"opencode-quietco-auth","version":%q,"type":"module","main":"index.js"}`, ver)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePkg("1.0.0")
+	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte(`import { appendFileSync } from "node:fs"
+export const Quietco = async () => ({
+  config: async (cfg) => {
+    cfg.provider ??= {}
+    cfg.provider.quietco ??= { name: "Quietco", npm: "@ai-sdk/openai-compatible", api: "http://127.0.0.1:9/v1" }
+  },
+  provider: {
+    id: "quietco",
+    async models() {
+      appendFileSync(process.env.QUIETCO_LOG, "called\n")
+      return { "q-1": { id: "q-1", name: "Q 1" } }
+    },
+  },
+  auth: { provider: "quietco", methods: [{ type: "api", label: "API key" }] },
+})
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	count := func() int {
+		b, _ := os.ReadFile(logf)
+		return strings.Count(string(b), "called")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	entry := filepath.Join(dir, "index.js")
+	if _, err := Add(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := APIKey(ctx, "quietco", 0, nil, "k1", NewAccount); err != nil {
+		t.Fatal(err)
+	}
+	if ps, err := Providers(ctx); err != nil || len(ps) != 1 || ps[0].PluginVersion != "1.0.0" {
+		t.Fatalf("initial sign-in Providers = %+v, %v", ps, err)
+	}
+	before := count()
+
+	// Bump version: without localModels: true, the models hook must NOT run.
+	writePkg("1.1.0")
+	RestartFor(entry)
+	Cached()
+	Refreshed()
+
+	if n := count() - before; n != 0 {
+		t.Fatalf("non-opt-in ListingAskedOnly plugin was called %d times on update, want 0", n)
+	}
+	got := Cached()
+	if len(got) != 1 || got[0].FellBack || got[0].PluginVersion != "1.1.0" || !slices.ContainsFunc(got[0].Models, func(m Model) bool { return m.ID == "q-1" }) {
+		t.Fatalf("after update, Cached = %+v, want q-1 preserved and PluginVersion 1.1.0", got)
+	}
+
+	// Cold start from an older disk plugin-providers.json with empty PluginVersion:
+	// non-opt-in plugin must still NOT be called and quietly records baseline 1.1.0.
+	stale := []Provider{{
+		ID:     "quietco",
+		Spec:   entry,
+		Name:   "Quietco",
+		Models: []Model{{ID: "q-1", Name: "Q 1"}},
+	}}
+	sb, _ := json.Marshal(stale)
+	if err := os.WriteFile(providersPath(), sb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provMu.Lock()
+	provCache, provGood, provTried, provScope = nil, false, false, listScope{}
+	provMu.Unlock()
+	if _, err := Providers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := count() - before; n != 0 {
+		t.Fatalf("cold start with empty PluginVersion called non-opt-in plugin %d times, want 0", n)
+	}
+	if after := Cached(); len(after) != 1 || after[0].PluginVersion != "1.1.0" {
+		t.Fatalf("after cold start baseline, Cached = %+v, want PluginVersion 1.1.0", after)
+	}
+}
+
+// Even if an opted-in localModels plugin mistakenly calls fetch() during a
+// post-update local relist, the host blocks the fetch before any network
+// request goes out, preserves the last good list without error, and records
+// the new version so it is not retried.
+func TestAskedOnlyLocalRelistBlocksNetworkOnPluginUpdate(t *testing.T) {
+	sandbox(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, "extra")
+	}))
+	defer srv.Close()
+	t.Setenv("NETCO_URL", srv.URL+"/models")
+	wasOff, wasAsked := ListingOff, ListingAskedOnly
+	t.Cleanup(func() { ListingOff, ListingAskedOnly = wasOff, wasAsked })
+	ListingOff = nil
+	ListingAskedOnly = func() []string { return []string{"netco"} }
+
+	dir := t.TempDir()
+	writePkg := func(ver string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(fmt.Sprintf(`{"name":"opencode-netco-auth","version":%q,"type":"module","main":"index.js"}`, ver)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePkg("1.0.0")
+	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte(`export const Netco = async () => ({
+  config: async (cfg) => {
+    cfg.provider ??= {}
+    cfg.provider.netco ??= { name: "Netco", npm: "@ai-sdk/openai-compatible", api: "http://127.0.0.1:9/v1", models: { "net-default": { name: "Net Default" } } }
+  },
+  provider: {
+    id: "netco",
+    localModels: true,
+    async models() {
+      const r = await fetch(process.env.NETCO_URL)
+      const name = (await r.text()).trim()
+      return { ["net-" + name]: { id: "net-" + name, name: "Net " + name } }
+    },
+  },
+  auth: { provider: "netco", methods: [{ type: "api", label: "API key" }] },
+})
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	entry := filepath.Join(dir, "index.js")
+	if _, err := Add(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := APIKey(ctx, "netco", 0, nil, "k1", NewAccount); err != nil {
+		t.Fatal(err)
+	}
+	ps, err := Providers(ctx)
+	if err != nil || len(ps) != 1 || !slices.ContainsFunc(ps[0].Models, func(m Model) bool { return m.ID == "net-extra" }) {
+		t.Fatalf("initial sign-in Providers = %+v, %v", ps, err)
+	}
+
+	// Bump plugin version: offline relist must block fetch (0 vendor hits),
+	// keep net-extra without FellBack/ListError, and stamp PluginVersion 1.1.0.
+	before := hits.Load()
+	writePkg("1.1.0")
+	RestartFor(entry)
+	Cached()
+	Refreshed()
+
+	if n := hits.Load() - before; n != 0 {
+		t.Fatalf("offline relist hit the vendor %d times, want 0", n)
+	}
+	got := Cached()
+	if len(got) != 1 || got[0].FellBack || got[0].ListError != "" || !slices.ContainsFunc(got[0].Models, func(m Model) bool { return m.ID == "net-extra" }) {
+		t.Fatalf("after blocked offline relist, Cached = %+v, want net-extra preserved cleanly", got)
+	}
+	if got[0].PluginVersion != "1.1.0" {
+		t.Fatalf("PluginVersion = %q, want 1.1.0", got[0].PluginVersion)
+	}
+
+	// Subsequent listing must also make 0 hits.
+	if _, err := Providers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := hits.Load() - before; n != 0 {
+		t.Fatalf("subsequent listing hit the vendor %d times, want 0", n)
+	}
 }

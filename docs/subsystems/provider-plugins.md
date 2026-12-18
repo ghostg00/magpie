@@ -778,3 +778,43 @@ recent stderr (`stderrTail`, waited on for at most 200 ms after exit so a
 grandchild holding stderr cannot stall reaping) and includes it in `quitErr`.
 Tests: `TestHostSurvivesPluginUnhandledRejectionAndUncaughtException`,
 `TestHostQuitIncludesStderrTail`.
+
+### Local metadata relist and external provider refreshes
+
+Providers in `ListingAskedOnly` (`provider.AskedOnly`: `agy-cli`, `agy-tui`,
+`antigravity`) are skipped by Magpie-initiated listings (`args.off`) so idle
+accounts never trigger vendor traffic or OAuth renewals. When a plugin update
+adds new model capabilities (such as `capabilities.input.pdf` for `#10443`),
+those capabilities would otherwise stay stale in `plugin-providers.json` until
+the user manually clicks **Fetch models**.
+
+A `ListingAskedOnly` provider plugin may opt in to one offline metadata relist
+after its installed `package.json` version changes (`Provider.PluginVersion`)
+by setting `provider.localModels: true`. Contract for `ctx.local === true`:
+- `host.js` skips `fresh()` sign-in renewal, blocks outbound `fetch()` through
+  `asked()` (`OfflineListingError`), and passes `{ auth, signal, local: true }`
+  without `refresh: true`.
+- The plugin must read only local state/cache and must not spawn vendor CLIs
+  or open network sockets when `ctx.local === true`. If local state is missing
+  it may return `Symbol.for("magpie.fellBack")` or throw, in which case Magpie
+  keeps the previous model list quietly without error and stamps the new
+  `PluginVersion` (`LocalTried`) so it is not retried until the next update.
+- Plugins that do not set `provider.localModels: true` are never called during
+  a post-update local relist; their previous list is preserved and baseline
+  `PluginVersion` is recorded quietly.
+- Providers switched off in Magpie (`ListingOff`) are always skipped.
+
+Separately, when another Magpie process writes a newer `plugin-providers.json`
+(for example `magpie provider refresh <id>` from a separate CLI process),
+`plugin.Cached()`, `CachedBySpec()` and `Listed()` reload `provCache` via
+`listedElsewhere()` (preserving disk `PluginVersion` verbatim and firing
+`listed()` outside `provWriteMu`/`provMu` when the list changed), and
+`internal/provider/hold.go` includes `plugin.ProvidersPath()` in `held.roots`
+and `StampNow()` (via `stampPathsLocked`) so `provider.Served()` and
+`gateway.takesPDF()` see the updated capabilities on the very next request
+without waiting for `keptFor` (1 minute).
+Tests: `TestAskedOnlyLocalRelistOnPluginUpdate`,
+`TestAskedOnlyWithoutLocalModelsStaysQuietOnPluginUpdate`,
+`TestAskedOnlyLocalRelistBlocksNetworkOnPluginUpdate`,
+`TestCachedReloadsWhenProvidersFileUpdatedExternally`,
+`TestServedReloadsWhenPluginProvidersUpdatedExternally`.

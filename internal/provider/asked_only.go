@@ -18,8 +18,10 @@ import (
 // search APIs on the web search's list by itself (AdoptSignedInSearch),
 // and asks its models only on a sign-in to it or the user's Fetch: never
 // at start, in the hourly listing, after another plugin's update or for a
-// request (plugin.ListingAskedOnly, newDue). Its list is the one it told
-// last until then.
+// request (plugin.ListingAskedOnly, newDue). When an opted-in plugin
+// (provider.localModels === true) updates to a new installed version, its
+// models hook may run once offline to refresh local model metadata without
+// contacting the vendor. Its list is the one it told last until then.
 //
 // The list is short and named on purpose. WorkBuddy's accounts were
 // banned after requests through other agents, not for being idle, and
